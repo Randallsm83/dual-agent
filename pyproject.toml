@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dual-agent"
+version = "0.1.0"
+description = "Dual-agent orchestrator: fast response + deep research in parallel"
+requires-python = ">=3.11"
+dependencies = [
+    "oz-agent-sdk>=0.1.0",
+    "click>=8.1",
+    "pyyaml>=6.0",
+    "pydantic>=2.0",
+    "rich>=13.0",
+]
+
+[project.scripts]
+dual-agent = "dual_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dual_agent"]

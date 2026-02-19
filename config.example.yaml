@@ -1,0 +1,27 @@
+# dual-agent configuration
+# Copy to ~/.config/dual-agent/config.yaml
+
+# Fast agent — responds immediately, optimized for speed.
+fast:
+  model: auto-efficient
+  # No skill — raw prompt, fast answer.
+
+# Deep research agent — follows a structured research methodology.
+deep:
+  model: claude-4-5-sonnet-thinking
+  skill: deep-research
+  # The skill enforces a 4-phase workflow:
+  #   1. Decompose the problem into research questions
+  #   2. Investigate each using web search, codebase tools, shell, MCP
+  #   3. Cross-reference and validate findings
+  #   4. Synthesize a comprehensive, sourced response
+
+# Cloud environment ID (optional).
+# Create one with: oz environment create ...
+# environment_id: YOUR_ENV_ID
+
+# How often to poll for run status updates (seconds).
+poll_interval: 5.0
+
+# Open agent sessions in Warp when spawned.
+open_on_spawn: true
