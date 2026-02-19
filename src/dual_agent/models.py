@@ -28,7 +28,7 @@ class DualAgentConfig(BaseModel):
     deep: AgentConfig = Field(
         default_factory=lambda: AgentConfig(
             model="claude-4-5-sonnet-thinking",
-            skill="deep-research",
+            skill="Randallsm83/dual-agent:deep-research",
         )
     )
     environment_id: Optional[str] = None
