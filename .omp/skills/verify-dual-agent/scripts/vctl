@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""Verification harness for the dual-agent CLI (stdlib only).
+
+Subcommands (see ../SKILL.md for the full recipe):
+  setup                         build the verification venv (editable install of this checkout)
+  doctor                        read-only health check of venv, build, and this run's fake Oz API
+  fake-oz start|stop|status     local stand-in for the Oz HTTP API on 127.0.0.1:41300-41399
+  run [opts] -- <dual-agent args>   drive dual-agent in a PTY and capture evidence
+  cleanup [--venv]              stop what this run started, remove scratch, keep evidence
+
+Run-scoped commands need VDA_RUN (letters, digits, . _ -), e.g.
+  export VDA_RUN=$(date +%Y%m%d-%H%M%S)-$$
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import errno
+import fcntl
+import json
+import os
+import re
+import select
+import shutil
+import shlex
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[4]
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "verify-dual-agent"
+VENV = STATE / "venv"
+PORT_RANGE = range(41300, 41400)
+FAKE_KEY = "fake-key-verify-dual-agent"  # not a credential: only the local fake Oz API ever sees it
+DEAD_PROXY = "http://127.0.0.1:9"  # closed port: any non-loopback HTTP(S) the CLI attempts fails fast
+PROMPT_TEXT = "What are you working on?"
+DEFAULT_FAST = "QUEUED,INPROGRESS,SUCCEEDED"
+DEFAULT_DEEP = "QUEUED,CLAIMED,INPROGRESS,INPROGRESS,SUCCEEDED"
+ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[=>()][0-9A-Za-z]?")
+
+
+def die(msg: str, code: int = 2) -> None:
+    print(f"vctl: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def run_id() -> str:
+    rid = os.environ.get("VDA_RUN", "")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", rid):
+        die("set VDA_RUN first, e.g. export VDA_RUN=$(date +%Y%m%d-%H%M%S)-$$")
+    return rid
+
+
+def run_dir() -> Path:
+    return STATE / "runs" / run_id()
+
+
+def evid_dir() -> Path:
+    return STATE / "evidence" / run_id()
+
+
+def now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# ---------------------------------------------------------------- fake Oz API
+
+
+def serve(args: argparse.Namespace) -> None:
+    rdir, edir = Path(args.run_dir), Path(args.evid_dir)
+    edir.mkdir(parents=True, exist_ok=True)
+    log_path, runs_path = edir / "fake-oz-requests.jsonl", edir / "fake-oz-runs.json"
+    script = {"fast": args.fast_states.split(","), "deep": args.deep_states.split(",")}
+    runs: dict[str, dict] = {}
+    lock = threading.Lock()
+    httpd = None
+    for port in PORT_RANGE:
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", port), None)  # handler set below
+            break
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+    if httpd is None:
+        die("no free port in 41300-41399")
+    base = f"http://127.0.0.1:{port}"
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):  # quiet stderr; requests go to the jsonl log
+            pass
+
+        def _send(self, code: int, obj) -> None:
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _record(self, body, code: int, extra: dict | None = None) -> None:
+            entry = {"ts": now(), "method": self.command, "path": self.path, "status": code,
+                     "auth_bearer_present": self.headers.get("Authorization", "").startswith("Bearer "),
+                     "body": body, **(extra or {})}
+            with lock:
+                with log_path.open("a") as f:
+                    f.write(json.dumps(entry) + "\n")
+                runs_path.write_text(json.dumps(runs, indent=2) + "\n")
+
+        def _item(self, r: dict, state: str) -> dict:
+            return {"run_id": r["run_id"], "task_id": r["run_id"], "state": state, "title": r["title"],
+                    "prompt": r["prompt"], "created_at": r["created_at"], "updated_at": now(),
+                    "started_at": r["created_at"] if state not in ("QUEUED", "PENDING") else None,
+                    "session_link": f"{base}/session/{r['run_id']}"}
+
+        def do_GET(self):
+            if self.path == "/__fake_oz/health":
+                return self._send(200, {"fake_oz": True, "run": args.run, "pid": os.getpid(), "port": port})
+            m = re.fullmatch(r"/agent/runs/([0-9a-f-]+)", self.path)
+            with lock:
+                r = runs.get(m.group(1)) if m else None
+                if r:
+                    state = r["states"][min(r["retrieves"], len(r["states"]) - 1)]
+                    r["retrieves"] += 1
+                    r["last_state"] = state
+            if not r:
+                self._record(None, 404)
+                return self._send(404, {"error": "not found"})
+            self._record(None, 200, {"state_returned": state})
+            self._send(200, self._item(r, state))
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                body = {"_unparsed": raw.decode(errors="replace")}
+            if self.path != "/agent/runs":
+                self._record(body, 404)
+                return self._send(404, {"error": "not found"})
+            if not self.headers.get("Authorization", "").startswith("Bearer "):
+                self._record(body, 401)
+                return self._send(401, {"error": "missing bearer"})
+            role = "fast" if "Fast" in body.get("title", "") else "deep"
+            rid = str(uuid.uuid4())
+            r = {"run_id": rid, "role": role, "title": body.get("title", ""), "prompt": body.get("prompt", ""),
+                 "model_id": (body.get("config") or {}).get("model_id"),
+                 "environment_id": (body.get("config") or {}).get("environment_id"),
+                 "skill": body.get("skill"), "states": script[role], "retrieves": 0,
+                 "last_state": script[role][0], "created_at": now()}
+            with lock:
+                runs[rid] = r
+            self._record(body, 200, {"run_id": rid})
+            self._send(200, {"run_id": rid, "state": script[role][0], "task_id": rid})
+
+    httpd.RequestHandlerClass = H
+    (rdir / "fake-oz.port").write_text(f"{port}\n")
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=httpd.shutdown).start())
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+
+
+def fake_pid() -> int | None:
+    p = run_dir() / "fake-oz.pid"
+    if not p.exists():
+        return None
+    pid = int(p.read_text())
+    # only a process we started: our script, _serve, and this run's dir on its command line
+    cmd = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return pid if ("_serve" in cmd and str(run_dir()) in cmd) else None
+
+
+def fake_health() -> dict | None:
+    pf = run_dir() / "fake-oz.port"
+    if not pf.exists():
+        return None
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(f"http://127.0.0.1:{pf.read_text().strip()}/__fake_oz/health", timeout=2) as r:
+            h = json.load(r)
+    except OSError:
+        return None
+    return h if h.get("run") == run_id() and h.get("pid") == fake_pid() else None
+
+
+def fake_start(args: argparse.Namespace) -> None:
+    rdir, edir = run_dir(), evid_dir()
+    if fake_health():
+        die(f"fake Oz API already running for run {run_id()}")
+    rdir.mkdir(parents=True, exist_ok=True)
+    edir.mkdir(parents=True, exist_ok=True)
+    (rdir / "fake-oz.port").unlink(missing_ok=True)
+    log = (rdir / "fake-oz.log").open("ab")
+    proc = subprocess.Popen(
+        [sys.executable, str(Path(__file__).resolve()), "_serve", "--run", run_id(), "--run-dir", str(rdir),
+         "--evid-dir", str(edir), "--fast-states", args.fast_states, "--deep-states", args.deep_states],
+        stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    (rdir / "fake-oz.pid").write_text(f"{proc.pid}\n")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        h = fake_health()
+        if h:
+            print(f"fake Oz API ready: http://127.0.0.1:{h['port']} pid={h['pid']} run={h['run']}")
+            print(f"  fast states: {args.fast_states}\n  deep states: {args.deep_states}")
+            print(f"  request log: {edir / 'fake-oz-requests.jsonl'}")
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.2)
+    die(f"fake Oz API did not become ready; see {rdir / 'fake-oz.log'}", 1)
+
+
+def fake_stop() -> None:
+    pid = fake_pid()
+    if pid is None:
+        print("fake Oz API: not running for this run")
+        return
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(25):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.2)
+    else:
+        os.kill(pid, signal.SIGKILL)
+    (run_dir() / "fake-oz.pid").unlink(missing_ok=True)
+    print(f"fake Oz API: stopped pid {pid}")
+
+
+# ---------------------------------------------------------------- setup / doctor
+
+
+def setup(_: argparse.Namespace) -> None:
+    uv = shutil.which("uv") or die("uv not on PATH (source ~/.config/zsh/agent-env.zsh first)")
+    STATE.mkdir(parents=True, exist_ok=True)
+    if not (VENV / "bin" / "python").exists():
+        subprocess.run([uv, "venv", "-q", "--python", "3.11", str(VENV)], check=True)
+    subprocess.run([uv, "pip", "install", "-q", "-e", str(REPO)], check=True,
+                   env={**os.environ, "VIRTUAL_ENV": str(VENV)})
+    print(f"venv ready: {VENV}\ndual-agent: {VENV / 'bin' / 'dual-agent'} (editable install of {REPO})")
+
+
+def doctor(_: argparse.Namespace) -> None:
+    ok = True
+
+    def check(cond: bool, good: str, bad: str) -> None:
+        nonlocal ok
+        print(("OK   " if cond else "FAIL ") + (good if cond else bad))
+        ok = ok and cond
+
+    py = VENV / "bin" / "python"
+    check(py.exists(), f"venv python {py}", f"no venv at {VENV}: run 'vctl setup'")
+    if py.exists():
+        r = subprocess.run([str(py), "-c", "import dual_agent,oz_agent_sdk,sys;"
+                            "print(dual_agent.__file__);print(oz_agent_sdk.__version__);print(sys.version.split()[0])"],
+                           capture_output=True, text=True)
+        lines = r.stdout.split()
+        src_ok = r.returncode == 0 and lines and Path(lines[0]).resolve().is_relative_to(REPO / "src")
+        check(bool(src_ok), f"dual_agent imports from this checkout ({lines[0] if lines else '?'}), "
+              f"oz-agent-sdk {lines[1] if len(lines) > 1 else '?'}, python {lines[2] if len(lines) > 2 else '?'}",
+              f"dual_agent not importable from {REPO / 'src'}: {r.stderr.strip() or r.stdout.strip()}")
+        h = subprocess.run([str(VENV / "bin" / "dual-agent"), "--help"], capture_output=True, text=True)
+        check(h.returncode == 0 and "Dispatch a prompt" in h.stdout, "dual-agent --help answers",
+              f"dual-agent --help failed: {h.stderr.strip()}")
+    user_cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dual-agent" / "config.yaml"
+    print(f"INFO user config {'exists' if user_cfg.exists() else 'absent'} at {user_cfg}; "
+          "vctl runs use an isolated XDG_CONFIG_HOME and never read or write it")
+    print(f"INFO WARP_API_KEY in caller env: {'set' if os.environ.get('WARP_API_KEY') else 'unset'} "
+          "(vctl run always strips it)")
+    if os.environ.get("VDA_RUN"):
+        h = fake_health()
+        pid = fake_pid()
+        if h:
+            print(f"OK   fake Oz API for run {run_id()}: http://127.0.0.1:{h['port']} pid {h['pid']}")
+        elif pid:
+            check(False, "", f"fake Oz API pid {pid} alive but health check fails; see {run_dir() / 'fake-oz.log'}")
+        else:
+            print(f"INFO no fake Oz API for run {run_id()}: dispatch runs will stop at the missing-key error")
+    else:
+        print("INFO VDA_RUN unset: run-scoped checks skipped")
+    sys.exit(0 if ok else 1)
+
+
+# ---------------------------------------------------------------- PTY driver
+
+
+def drive(args: argparse.Namespace) -> None:
+    cli = VENV / "bin" / "dual-agent"
+    if not cli.exists():
+        die("no venv: run 'vctl setup'")
+    argv = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+    rdir, edir = run_dir(), evid_dir()
+    out = edir / args.name
+    if out.exists():
+        die(f"evidence step {out} already exists; pick another --name")
+    out.mkdir(parents=True)
+    xdg = rdir / "xdg-config"
+    xdg.mkdir(parents=True, exist_ok=True)
+
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("WARP_API_KEY", "OZ_API_BASE_URL", "OZ_API_CUSTOM_HEADERS")
+           and k.lower() not in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")}
+    env.update(XDG_CONFIG_HOME=str(xdg), TERM="xterm-256color", COLUMNS=str(args.cols), LINES="50",
+               PATH=f"{VENV / 'bin'}:{env.get('PATH', '')}", PYTHONUNBUFFERED="1")
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+        env[k] = env[k.lower()] = DEAD_PROXY
+    env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    h = fake_health()
+    if h:
+        env["OZ_API_BASE_URL"] = f"http://127.0.0.1:{h['port']}"
+        if not args.no_key:
+            env["WARP_API_KEY"] = FAKE_KEY
+    elif "--api-key" in argv:
+        die("refusing --api-key without this run's fake Oz API: it would call the real Warp cloud")
+    shown_env = {k: env[k] for k in ("XDG_CONFIG_HOME", "OZ_API_BASE_URL", "HTTPS_PROXY", "NO_PROXY") if k in env}
+    shown_env["WARP_API_KEY"] = "<fake local key>" if "WARP_API_KEY" in env else "<unset>"
+
+    req_log = edir / "fake-oz-requests.jsonl"
+    req_before = len(req_log.read_text().splitlines()) if req_log.exists() else 0
+    master, slave = os.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, args.cols, 0, 0))
+
+    def ctty() -> None:
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)  # PTY becomes the controlling tty so ^C is a real SIGINT
+
+    t0 = time.time()
+    proc = subprocess.Popen([str(cli), *argv], stdin=slave, stdout=slave, stderr=slave, env=env,
+                            cwd=str(rdir), start_new_session=True, preexec_fn=ctty)
+    os.close(slave)
+    raw = bytearray()
+    sent_input = interrupted = timed_out = False
+    events: list[dict] = []
+    while True:
+        elapsed = time.time() - t0
+        if args.input is not None and not sent_input and PROMPT_TEXT.encode() in raw:
+            os.write(master, args.input.encode() + b"\r")
+            sent_input = True
+            events.append({"t": round(elapsed, 2), "event": "typed", "text": args.input})
+        if args.interrupt_after is not None and not interrupted and elapsed >= args.interrupt_after:
+            os.write(master, b"\x03")
+            interrupted = True
+            events.append({"t": round(elapsed, 2), "event": "ctrl-c"})
+        if elapsed >= args.timeout and proc.poll() is None:
+            timed_out = True
+            events.append({"t": round(elapsed, 2), "event": "timeout-kill"})
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
+        r, _, _ = select.select([master], [], [], 0.1)
+        if r:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                chunk = b""
+            if chunk:
+                raw += chunk
+                continue
+            if proc.poll() is not None:
+                break
+        elif proc.poll() is not None:
+            break
+    os.close(master)
+    code = proc.wait()
+    text = ANSI.sub("", raw.decode(errors="replace")).replace("\r\n", "\n").replace("\r", "\n")
+    (out / "transcript.raw").write_bytes(bytes(raw))
+    (out / "transcript.txt").write_text(text)
+    (out / "command.txt").write_text(shlex.join(["dual-agent", *argv]) + "\n" +
+                                     "".join(f"{k}={v}\n" for k, v in shown_env.items()))
+    req_after = req_log.read_text().splitlines() if req_log.exists() else []
+    cfg_files = {str(p.relative_to(xdg)): p.read_text() for p in sorted(xdg.rglob("*")) if p.is_file()}
+    result = {"step": args.name, "argv": ["dual-agent", *argv], "exit_code": code, "timed_out": timed_out,
+              "duration_s": round(time.time() - t0, 2), "events": events,
+              "fake_oz_requests": [json.loads(l) for l in req_after[req_before:]],
+              "xdg_config_files": cfg_files}
+    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    tail = [l for l in text.splitlines() if l.strip()][-args.show:]
+    print("\n".join(tail))
+    print(f"--- exit={code} timed_out={timed_out} fake_oz_requests={len(result['fake_oz_requests'])} "
+          f"evidence={out}")
+    sys.exit(124 if timed_out else code)
+
+
+def cleanup(args: argparse.Namespace) -> None:
+    fake_stop()
+    rdir = run_dir()
+    if rdir.exists():
+        shutil.rmtree(rdir)
+        print(f"removed scratch {rdir}")
+    if args.venv and VENV.exists():
+        shutil.rmtree(VENV)
+        print(f"removed venv {VENV}")
+    e = evid_dir()
+    files = sorted(p for p in e.rglob("*") if p.is_file()) if e.exists() else []
+    print(f"evidence kept: {e} ({len(files)} files)" if files else f"WARNING no evidence at {e}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="vctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("setup").set_defaults(fn=setup)
+    sub.add_parser("doctor").set_defaults(fn=doctor)
+    f = sub.add_parser("fake-oz")
+    f.add_argument("action", choices=["start", "stop", "status"])
+    f.add_argument("--fast-states", default=DEFAULT_FAST, help=f"comma list per retrieve (default {DEFAULT_FAST})")
+    f.add_argument("--deep-states", default=DEFAULT_DEEP, help=f"comma list per retrieve (default {DEFAULT_DEEP})")
+    f.set_defaults(fn=lambda a: {"start": fake_start, "stop": lambda _: fake_stop(),
+                                 "status": lambda _: print(json.dumps(fake_health()))}[a.action](a))
+    s = sub.add_parser("_serve")
+    for o in ("--run", "--run-dir", "--evid-dir", "--fast-states", "--deep-states"):
+        s.add_argument(o, required=True)
+    s.set_defaults(fn=serve)
+    r = sub.add_parser("run")
+    r.add_argument("--name", required=True, help="evidence step name (directory under the run's evidence)")
+    r.add_argument("--input", help=f"text to type when '{PROMPT_TEXT}' appears")
+    r.add_argument("--timeout", type=float, default=60.0)
+    r.add_argument("--interrupt-after", type=float, help="send Ctrl+C after N seconds")
+    r.add_argument("--no-key", action="store_true", help="do not provide the fake WARP_API_KEY")
+    r.add_argument("--cols", type=int, default=160)
+    r.add_argument("--show", type=int, default=25, help="transcript lines to echo")
+    r.add_argument("argv", nargs=argparse.REMAINDER)
+    r.set_defaults(fn=drive)
+    c = sub.add_parser("cleanup")
+    c.add_argument("--venv", action="store_true", help="also remove the shared verification venv")
+    c.set_defaults(fn=cleanup)
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()
