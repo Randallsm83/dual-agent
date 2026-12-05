@@ -35,10 +35,14 @@ dual-agent --fast-model auto-efficient --deep-model claude-4-5-sonnet-thinking -
 # Spawn without polling (fire-and-forget)
 dual-agent --no-monitor -p "..."
 
+# Give the agents repository context (repeatable; defaults to the GitHub repo of the `origin` remote)
+dual-agent --repo owner/repo -p "..."
+
 # Subcommands
 dual-agent init      # write default config to ~/.config/dual-agent/config.yaml
 dual-agent config    # print effective merged config
 dual-agent models    # list available Oz models (shells out to `oz model list`)
+dual-agent status    # list recent runs (-n/--limit)
 ```
 
 There are **no tests** in this project. Don't waste time looking for a `tests/` directory or a pytest config.
@@ -62,6 +66,7 @@ deep:
 environment_id: null            # optional Oz cloud environment
 poll_interval: 5.0              # seconds between status polls
 open_on_spawn: true             # currently unused in code
+repositories: []                # owner/repo names sent to the agents as context
 ```
 
 CLI flags (`--fast-model`, `--deep-model`, `--environment`) override the loaded config in-memory before `run_dual_agents` is called. The config file itself is never written to by the orchestrator; only `dual-agent init` creates it.
@@ -94,7 +99,7 @@ Entry point declared in `pyproject.toml`: `dual-agent = "dual_agent.cli:main"`.
 `orchestrator.py:19-20` computes a local path `_PACKAGE_ROOT/.warp/skills/deep-research`, but it is **not currently passed to the SDK** — the spawn call uses `agent_cfg.skill` (a string ID like `Randallsm83/dual-agent:deep-research`, resolved server-side from the Warp skill registry). The local `.warp/skills/` directory exists but is dev-time only. If you need the orchestrator to upload a local skill instead of referencing a published one, that wiring does not exist yet.
 
 ### `dual-agent models` quirk
-`cli.py:103-122` shells out to `oz model list` using `subprocess.run([...], shell=True)`. On POSIX, `shell=True` with a list `argv` runs only `argv[0]` through the shell and discards the rest — this works on Windows (where Warp's CLI primarily lives) but is fragile on macOS/Linux. If you touch this, drop `shell=True` or pass a single string.
+The `models` command in `cli.py` shells out to `oz model list` using `subprocess.run([...], shell=True)`. On POSIX, `shell=True` with a list `argv` runs only `argv[0]` through the shell and discards the rest — this works on Windows (where Warp's CLI primarily lives) but is fragile on macOS/Linux. If you touch this, drop `shell=True` or pass a single string.
 
 ## Conventions
 

@@ -31,6 +31,7 @@ class DualAgentConfig(BaseModel):
             skill="Randallsm83/dual-agent:deep-research",
         )
     )
+    repositories: list[str] = Field(default_factory=list)
     environment_id: Optional[str] = None
     poll_interval: float = 5.0
     open_on_spawn: bool = True
