@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -11,7 +13,24 @@ from rich.console import Console
 
 from .config import default_config_path, ensure_config_exists, load_config
 from .models import DualAgentConfig
-from .orchestrator import run_dual_agents
+
+
+def _detect_github_repo() -> Optional[str]:
+    """Detect GitHub owner/repo from the current directory's git remote."""
+    try:
+        result = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            return None
+        url = result.stdout.strip()
+        # git@github.com:owner/repo.git or https://github.com/owner/repo.git
+        match = re.search(r"github\.com[:/]([^/]+/[^/]+?)(?:\.git)?$", url)
+        return match.group(1) if match else None
+    except FileNotFoundError:
+        return None
 
 console = Console()
 
@@ -30,6 +49,12 @@ console = Console()
     help="Path to config YAML.",
 )
 @click.option("--no-monitor", is_flag=True, help="Spawn agents and exit without polling.")
+@click.option(
+    "--repo", "-r",
+    multiple=True,
+    type=str,
+    help="GitHub repo (owner/repo). Repeatable. Auto-detected from CWD if omitted.",
+)
 def main(
     ctx: click.Context,
     prompt: Optional[str],
@@ -39,6 +64,7 @@ def main(
     api_key: Optional[str],
     config_path: Optional[Path],
     no_monitor: bool,
+    repo: tuple[str, ...],
 ) -> None:
     """Dispatch a prompt to fast + deep research agents in parallel.
 
@@ -69,10 +95,21 @@ def main(
     if environment:
         cfg.environment_id = environment
 
+    # Resolve repositories: explicit flags > config file > auto-detect from CWD.
+    if repo:
+        cfg.repositories = list(repo)
+    elif not cfg.repositories:
+        detected = _detect_github_repo()
+        if detected:
+            cfg.repositories = [detected]
+            console.print(f"[dim]Auto-detected repo:[/] {detected}")
+
     if no_monitor:
         cfg.poll_interval = 0
 
     # Run the orchestrator.
+    from .orchestrator import run_dual_agents
+
     asyncio.run(run_dual_agents(prompt, cfg, api_key=api_key))
 
 
@@ -97,6 +134,64 @@ def config() -> None:
     console.print(f"  Poll interval:  {cfg.poll_interval}s")
     console.print(f"  Open on spawn:  {cfg.open_on_spawn}")
     console.print()
+
+
+@main.command()
+@click.option("-n", "--limit", type=int, default=10, help="Number of recent runs to show.")
+@click.option("--api-key", type=str, envvar="WARP_API_KEY", help="Warp API key.")
+def status(limit: int, api_key: Optional[str]) -> None:
+    """Show recent dual-agent runs and their status."""
+    import os
+
+    from rich.table import Table
+
+    from oz_agent_sdk import AsyncOzAPI
+
+    key = api_key or os.environ.get("WARP_API_KEY")
+    if not key:
+        console.print("[red bold]Error:[/] No API key. Set WARP_API_KEY or pass --api-key.")
+        raise SystemExit(1)
+
+    async def _fetch() -> None:
+        async with AsyncOzAPI(api_key=key) as client:
+            resp = await client.agent.runs.list(limit=limit)
+
+            if not resp.runs:
+                console.print("[dim]No dual-agent runs found.[/]")
+                return
+
+            state_styles = {
+                "QUEUED": "dim",
+                "PENDING": "dim",
+                "CLAIMED": "yellow",
+                "INPROGRESS": "cyan bold",
+                "SUCCEEDED": "green bold",
+                "FAILED": "red bold",
+                "CANCELLED": "red",
+            }
+
+            table = Table(title="Recent Dual-Agent Runs", show_lines=True)
+            table.add_column("Title", style="bold", width=24)
+            table.add_column("State", width=14)
+            table.add_column("Created", width=20)
+            table.add_column("Run ID", width=38)
+            table.add_column("Session Link", overflow="fold")
+
+            for run in resp.runs:
+                style = state_styles.get(run.state, "white")
+                table.add_row(
+                    run.title,
+                    f"[{style}]{run.state}[/{style}]",
+                    run.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+                    run.run_id,
+                    run.session_link or "—",
+                )
+
+            console.print()
+            console.print(table)
+            console.print()
+
+    asyncio.run(_fetch())
 
 
 @main.command()

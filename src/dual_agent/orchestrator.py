@@ -49,6 +49,20 @@ def _build_status_table(runs: list[RunStatus]) -> Table:
     return table
 
 
+def _build_prompt(prompt: str, repositories: list[str]) -> str:
+    """Prepend repository context to the user prompt when available."""
+    if not repositories:
+        return prompt
+    lines = ["[Repository context: You are working on the following GitHub repositories:"]
+    for repo in repositories:
+        lines.append(f"  - {repo} (https://github.com/{repo})")
+    lines.append(
+        "Clone any that are not already checked out with "
+        "`gh repo clone <owner/repo>`.]\n"
+    )
+    return "\n".join(lines) + "\n" + prompt
+
+
 async def _spawn_agent(
     client: AsyncOzAPI,
     prompt: str,
@@ -60,8 +74,10 @@ async def _spawn_agent(
     agent_cfg = config.fast if role == AgentRole.FAST else config.deep
     label = "Fast" if role == AgentRole.FAST else "Deep Research"
 
+    enriched_prompt = _build_prompt(prompt, config.repositories)
+
     run_kwargs: dict = {
-        "prompt": prompt,
+        "prompt": enriched_prompt,
         "title": f"[dual-agent] {label}",
         "config": {
             "model_id": agent_cfg.model,
@@ -137,10 +153,6 @@ async def run_dual_agents(
 
         runs = [fast_run, deep_run]
 
-        # --- Show initial status ---
-        console.print()
-        console.print(_build_status_table(runs))
-
         # --- Poll until both are done ---
         console.print("\n[dim]Monitoring runs (Ctrl+C to detach)...[/]\n")
 
@@ -169,9 +181,6 @@ async def run_dual_agents(
 
         # --- Final summary ---
         console.print()
-        console.print(_build_status_table(runs))
-        console.print()
-
         for run in runs:
             if run.session_link:
                 console.print(f"{run.emoji} {run.label}: [link={run.session_link}]{run.session_link}[/link]")
