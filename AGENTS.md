@@ -32,24 +32,28 @@ dual-agent -p "Fix the auth timeout bug"
 # Override models
 dual-agent --fast-model auto-efficient --deep-model claude-4-5-sonnet-thinking -p "..."
 
-# Spawn without polling (fire-and-forget)
+# Meant as spawn-and-exit, but currently still monitors to completion, polling with no delay (see Gotchas)
 dual-agent --no-monitor -p "..."
 
 # Give the agents repository context (repeatable; defaults to the GitHub repo of the `origin` remote)
 dual-agent --repo owner/repo -p "..."
 
+# Other flags: --config PATH (alternate config YAML), -e/--environment ID, --api-key KEY (defaults to $WARP_API_KEY)
+
 # Subcommands
 dual-agent init      # write default config to ~/.config/dual-agent/config.yaml
-dual-agent config    # print effective merged config
+dual-agent config    # print the default config file merged with built-in defaults (ignores --config and other flags)
 dual-agent models    # list available Oz models (shells out to `oz model list`)
 dual-agent status    # list recent runs (-n/--limit)
 ```
 
 There are **no tests** in this project. Don't waste time looking for a `tests/` directory or a pytest config.
 
+To verify CLI behaviour after a change, use the PTY harness in `.omp/skills/verify-dual-agent/` (read its `SKILL.md` first). With `VDA_RUN` exported, `scripts/vctl setup`, `fake-oz start`, `run --name <step> -- <dual-agent args>` and `cleanup` drive the real CLI against a local fake Oz API, so it needs no `WARP_API_KEY` and creates no billed runs. `features/monitor.md` there records the monitoring journeys that currently fail.
+
 ## Environment
 
-- `WARP_API_KEY` — required, read by `_spawn_agent` via the `--api-key` flag (which has `envvar="WARP_API_KEY"`). The orchestrator exits with an error if it's missing.
+- `WARP_API_KEY` — required, read by `run_dual_agents` (and separately by the `status` subcommand) via the `--api-key` flag (which has `envvar="WARP_API_KEY"`). The orchestrator exits with an error if it's missing.
 - No `.env` file is read automatically. Set the env var in your shell or pass `--api-key`.
 
 ## Config system (XDG)
@@ -77,7 +81,7 @@ CLI flags (`--fast-model`, `--deep-model`, `--environment`) override the loaded 
 src/dual_agent/
 ├── __init__.py
 ├── __main__.py        # `python -m dual_agent` entry → cli.main
-├── cli.py             # Click command group; `main`, `init`, `config`, `models` subcommands
+├── cli.py             # Click command group; `main`, `init`, `config`, `status`, `models` subcommands
 ├── config.py          # XDG-aware YAML loader; default_config_path(), load_config(), ensure_config_exists()
 ├── models.py          # Pydantic models: AgentRole, AgentConfig, DualAgentConfig, RunStatus
 └── orchestrator.py    # Async core: _spawn_agent, _poll_until_done, run_dual_agents
@@ -90,7 +94,7 @@ Entry point declared in `pyproject.toml`: `dual-agent = "dual_agent.cli:main"`.
 ### Concurrency model
 `run_dual_agents` (`orchestrator.py`) opens a single `AsyncOzAPI` client, then:
 1. **Spawns both agents in parallel** via `asyncio.gather(_spawn_agent(...FAST), _spawn_agent(...DEEP))`. Each spawn calls `client.agent.run(...)` and immediately re-fetches via `client.agent.runs.retrieve(run_id)` to get the `session_link` (the initial `agent.run` response only has `run_id`, `state`, `task_id`).
-2. **Polls both concurrently** — one `_poll_until_done` task per run, wrapped in `asyncio.create_task`. The outer loop drives `Live(_build_status_table(...))` updates by waking on `asyncio.wait(..., return_when=FIRST_COMPLETED)`.
+2. **Polls both concurrently** — one `_poll_until_done` task per run, wrapped in `asyncio.create_task`. The outer loop drives `Live(_build_status_table(...))` updates by waking on `asyncio.wait(..., timeout=config.poll_interval, return_when=FIRST_COMPLETED)`.
 3. **Returns the final `RunStatus` list** once both reach a terminal state (`SUCCEEDED` / `FAILED` / `CANCELLED`).
 
 `Ctrl+C` during monitoring is caught — the agents keep running cloud-side; the user is told how to re-attach with `oz run get <run_id>`.
@@ -115,3 +119,4 @@ The `models` command in `cli.py` shells out to `oz model list` using `subprocess
 - **No `.env` loading.** The CLI reads env vars directly via Click's `envvar=` parameter; if you add new env-driven config, follow that pattern.
 - **`open_on_spawn` in `DualAgentConfig` is unused.** It's read in `dual-agent config` output but no code branches on it. Either wire it up or remove it if it stays dead.
 - **API key error path uses `SystemExit(1)`, not Click's exception machinery** — keep this consistent if you add similar checks.
+- **`--no-monitor` is not fire-and-forget.** `cli.py` only sets `cfg.poll_interval = 0`, and `run_dual_agents` has no branch that skips monitoring, so `_poll_until_done` runs with `asyncio.sleep(0)`: a back-to-back loop of `runs.retrieve` calls until both runs are terminal. The flag's `--help` text ("Spawn agents and exit without polling") states the intent, not the behaviour.
